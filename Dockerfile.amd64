@@ -1,0 +1,55 @@
+# 交叉构建 amd64（宿主 arm64）：前端在宿主架构原生跑，后端按目标平台编译
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web_image
+
+RUN npm config set registry https://registry.npmmirror.com \
+    && npm install -g pnpm@10
+
+WORKDIR /build
+
+COPY ./package.json ./pnpm-lock.yaml ./pnpm-workspace.yaml /build/
+
+RUN pnpm config set registry https://registry.npmmirror.com \
+    && (pnpm install --frozen-lockfile || pnpm install --no-frozen-lockfile)
+
+COPY . /build
+
+RUN pnpm run add-version && pnpm run build-only
+
+# =========================================
+FROM golang:1.22-alpine3.19 AS server_image
+
+WORKDIR /build
+
+RUN sed -i "s@dl-cdn.alpinelinux.org@mirrors.aliyun.com@g" /etc/apk/repositories \
+    && apk add --no-cache bash curl gcc git musl-dev
+
+ENV GO111MODULE=on \
+    CGO_ENABLED=1 \
+    CGO_CFLAGS="-D_LARGEFILE64_SOURCE" \
+    GOPROXY=https://goproxy.cn,direct \
+    GOTOOLCHAIN=local
+
+COPY ./service/go.mod ./service/go.sum ./
+
+RUN go mod download
+
+COPY ./service .
+
+RUN go build -o sun-panel --ldflags="-s -w -X sun-panel/global.RUNCODE=release -X sun-panel/global.ISDOCKER=true" main.go
+
+# =========================================
+FROM alpine:3.19
+
+WORKDIR /app
+
+COPY --from=web_image /build/dist /app/web
+COPY --from=server_image /build/sun-panel /app/sun-panel
+
+EXPOSE 3002
+
+RUN sed -i "s@dl-cdn.alpinelinux.org@mirrors.aliyun.com@g" /etc/apk/repositories \
+    && apk add --no-cache bash ca-certificates su-exec tzdata \
+    && chmod +x ./sun-panel \
+    && ./sun-panel -config-reset
+
+CMD ["./sun-panel"]
